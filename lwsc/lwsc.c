@@ -293,7 +293,8 @@ static void start_voice_player_locked(void)
 {
     if (!voice_active || ao_playing) return;
     int bytes = buffered_audio_bytes(&ao_voice_cb);
-    if (bytes < FRAME_BYTES * 5 && !(voice_end_at && bytes > 0)) return;
+    // Buffer about 300 ms before starting to absorb initial network jitter.
+    if (bytes < FRAME_BYTES * 15 && !(voice_end_at && bytes > 0)) return;
     pthread_t ao_thread;
     ao_playing = true;
     ao_playing_voice = true;

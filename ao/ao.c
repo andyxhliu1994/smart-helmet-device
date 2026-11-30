@@ -144,7 +144,8 @@ RK_S32 open_device_ao(	RK_S32 s32SampleRate ) {
 
 	aoAttr.u32PtNumPerFrm = u32FrameCnt;
 	//以下参数没有特殊需要，无需修改
-	aoAttr.u32FrmNum = 4;
+	// Leave headroom for scheduler jitter while streaming 20 ms PCM frames.
+	aoAttr.u32FrmNum = 16;
 	aoAttr.u32EXFlag = 0;
 	aoAttr.u32ChnCnt = 2;
 
@@ -318,7 +319,8 @@ void *ao_play_task(void *arg) {
             fflush(stdout); 
         }
 
-        usleep(1000 * 20);
+        // Slightly outpace the 20 ms audio period; AO blocks when its queue is full.
+        usleep(1000 * 18);
     }
 	ao_playing = false;
 	ao_playing_voice = false;
