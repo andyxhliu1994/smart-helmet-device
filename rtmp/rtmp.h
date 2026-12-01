@@ -11,6 +11,10 @@ extern "C" {
 
 int init_rtmp(int id );
 int deinit_rtmp(int id );
+int rtmp_request_start(void);
+void rtmp_request_stop(void);
+void rtmp_tick(void);
+bool rtmp_is_streaming(void);
 int rtmp_write_video_frame(int id, unsigned char *buffer, unsigned int buffer_size,
                               int64_t present_time, int key_frame);
 int rtmp_write_audio_frame(int id, unsigned char *buffer, unsigned int buffer_size,

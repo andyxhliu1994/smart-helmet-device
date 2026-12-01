@@ -12,8 +12,6 @@ void *VI_task(void *arg) {
 	void *pData = RK_NULL;
 	int loopCount = 0;
 	int s32Ret;
-	int rtmp_en = ( strlen( rtmpServerUrl ) <=3 )? 0: 1;
-	int rtmp_send_fail_t = 0;
 
 	VENC_STREAM_S stFrame;
 	stFrame.pstPack = (VENC_PACK_S*)malloc(sizeof(VENC_PACK_S));
@@ -47,33 +45,13 @@ void *VI_task(void *arg) {
 						stFrame.pstPack->u64PTS, nowUs - stFrame.pstPack->u64PTS);
 			}
 
-			if( rtmp_en ){
-				if ((stFrame.pstPack->DataType.enH264EType == H264E_NALU_IDRSLICE) ||
-					(stFrame.pstPack->DataType.enH264EType == H264E_NALU_ISLICE) ||
-					(stFrame.pstPack->DataType.enH265EType == H265E_NALU_IDRSLICE) ||
-					(stFrame.pstPack->DataType.enH265EType == H265E_NALU_ISLICE)) {
-					// rk_storage_write_video_frame(0, data, stFrame.pstPack->u32Len,
-					//                              stFrame.pstPack->u64PTS, 1);
-					int ret = rtmp_write_video_frame(0, (unsigned char*)pData, stFrame.pstPack->u32Len, stFrame.pstPack->u64PTS,1);		
-					if( ret != 0 )
-						rtmp_send_fail_t ++;
-					else
-						rtmp_send_fail_t = 0;
-				} else {
-					// rk_storage_write_video_frame(0, data, stFrame.pstPack->u32Len,
-					//                              stFrame.pstPack->u64PTS, 0);
-					int ret = rtmp_write_video_frame(0, (unsigned char*)pData, stFrame.pstPack->u32Len, stFrame.pstPack->u64PTS,0);	
-					if( ret != 0 )
-						rtmp_send_fail_t ++;
-					else
-						rtmp_send_fail_t = 0;								
-				}
-
-				if( rtmp_send_fail_t >= mainStreamFps * 10 ){
-					RK_LOGE("RTMP send frame error ");
-					quit = 1;
-					break;
-				}
+			if (rtmp_is_streaming()) {
+				int key_frame =
+					stFrame.pstPack->DataType.enH264EType == H264E_NALU_IDRSLICE ||
+					stFrame.pstPack->DataType.enH264EType == H264E_NALU_ISLICE;
+				rtmp_write_video_frame(0, (unsigned char*)pData,
+				                       stFrame.pstPack->u32Len,
+				                       stFrame.pstPack->u64PTS, key_frame);
 			}
 
 			s32Ret = RK_MPI_VENC_ReleaseStream( H264_VENC_CHN, &stFrame);

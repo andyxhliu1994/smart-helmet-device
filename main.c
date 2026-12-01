@@ -114,7 +114,6 @@ int main(int argc, char *argv[]) {
 	startup_trace("init_keys_done", 0);
 
 	if(  0 == check_network() ){
-		init_rtmp(0);
 		init_rtsp();
 		init_httpc();
 		init_lwsc();
@@ -124,6 +123,7 @@ int main(int argc, char *argv[]) {
 	/************** */
 	while (!quit) {
 		sleep(1);
+		rtmp_tick();
 		uptime++;
 	}
 	/************** */	

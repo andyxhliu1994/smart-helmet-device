@@ -1,4 +1,5 @@
 #include "lwsc.h"
+#include "rtmp.h"
 
 struct lws_context *context = NULL;
 struct lws *wsi_cmd = NULL;
@@ -39,7 +40,7 @@ static char platform_photo_cmd_id[96] = {0};
 #define UPLOAD_ACK_TIMEOUT_SECONDS 5
 #define VOICE_END_TIMEOUT_SECONDS 5
 #define DEVICE_PROTOCOL_VERSION "1.0"
-#define DEVICE_APP_VERSION "1.1.2"
+#define DEVICE_APP_VERSION "1.2.0"
 
 #define LWSC_RECONNECT_SECONDS 10
 
@@ -181,6 +182,7 @@ static void handle_platform_command(const char *cmd, cJSON *root)
         bool playing = voice_active || ao_playing;
         pthread_mutex_unlock(&voice_lock);
         cJSON_AddBoolToObject(data, "playing", playing);
+        cJSON_AddBoolToObject(data, "streaming", rtmp_is_streaming());
         struct timespec uptime = {0};
         clock_gettime(CLOCK_MONOTONIC, &uptime);
         cJSON_AddNumberToObject(data, "uptime_seconds", (double)uptime.tv_sec);
@@ -198,6 +200,19 @@ static void handle_platform_command(const char *cmd, cJSON *root)
         pthread_mutex_unlock(&control_lock);
         queue_command_ack(id, "accepted", NULL);
         if (take_photo() != 0) lwsc_interrupt_platform_photo();
+        return;
+    }
+    if (strcmp(cmd, "start_rtmp") == 0) {
+        queue_command_ack(id, "accepted", NULL);
+        int result = rtmp_request_start();
+        queue_command_result(id, cmd, result == 0 ? "success" : "failed",
+                             result == 0 ? NULL : "EXECUTION_FAILED", NULL);
+        return;
+    }
+    if (strcmp(cmd, "stop_rtmp") == 0) {
+        queue_command_ack(id, "accepted", NULL);
+        rtmp_request_stop();
+        queue_command_result(id, cmd, "success", NULL, NULL);
         return;
     }
     if (strcmp(cmd, "start_pcm") == 0) {
