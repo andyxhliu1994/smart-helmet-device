@@ -353,6 +353,7 @@ int ao_play_snd( enum snd_id snd )
 		case SND_SOS_SENDING: file_name = "sos_sending.pcm"; break;
 		case SND_SOS_SENT: file_name = "sos_sent.pcm"; break;
 		case SND_SOS_FAILED: file_name = "sos_failed.pcm"; break;
+		case SND_REC_VI_TOO_SHORT: file_name = "video_too_short.pcm"; break;
 		default: file_name = "di.pcm";break;			
 	}
 	if( file_name == NULL )

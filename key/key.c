@@ -37,6 +37,7 @@ bool powerkey_en = false;
 #define PHOTO_LONG_PRESS_MS 1000
 #define SOS_LONG_PRESS_MS 2000
 #define VIDEO_MAX_DURATION_MS 60000
+#define VIDEO_MIN_DURATION_MS 3000
 
 static pthread_mutex_t video_upload_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool video_uploading = false;
@@ -77,8 +78,13 @@ static void *video_upload_task(void *arg)
     return NULL;
 }
 
-static void finish_button_video(void)
+static void finish_button_video(long long recorded_ms)
 {
+    if (recorded_ms < VIDEO_MIN_DURATION_MS) {
+        discard_file_rec();
+        ao_play_snd(SND_REC_VI_TOO_SHORT);
+        return;
+    }
     struct video_upload_job *job = (struct video_upload_job *)calloc(1, sizeof(*job));
     if (!job) {
         discard_file_rec();
@@ -184,7 +190,7 @@ void *key_event_task(void *arg)
                                 photo_pressed = false;
                                 if (button_h264_started) {
                                     button_h264_started = false;
-                                    finish_button_video();
+                                    finish_button_video(key_now_ms() - video_start_ms);
                                 } else if (!photo_long_used) {
                                     if (lwsc_platform_recording()) lwsc_interrupt_platform_recording();
                                     if (!video_upload_is_busy() && !save_file && !take_photo_one) {
@@ -243,7 +249,7 @@ void *key_event_task(void *arg)
         if (button_h264_started &&
             now_ms - video_start_ms >= VIDEO_MAX_DURATION_MS) {
             button_h264_started = false;
-            finish_button_video();
+            finish_button_video(now_ms - video_start_ms);
         }
         if (sos_pressed && !sos_sent &&
             now_ms - sos_down_ms >= SOS_LONG_PRESS_MS) {

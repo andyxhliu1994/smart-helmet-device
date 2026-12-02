@@ -409,6 +409,7 @@ enum snd_id{
 	SND_SOS_SENDING,
 	SND_SOS_SENT,
 	SND_SOS_FAILED,
+	SND_REC_VI_TOO_SHORT,
 };
 
 RK_S32 ao_set_other(RK_S32 s32SetVolume);
