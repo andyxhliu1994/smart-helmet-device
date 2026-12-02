@@ -61,6 +61,7 @@ INC_FLAGS += -I$(CURRENT_DIR)/rtmp
 INC_FLAGS += -I$(CURRENT_DIR)/httpc
 INC_FLAGS += -I$(CURRENT_DIR)/lwsc
 INC_FLAGS += -I$(CURRENT_DIR)/key
+INC_FLAGS += -I$(CURRENT_DIR)/telemetry
 
 # INC_FLAGS += -I $(RK_SDK_ROOT)/external/rknpu2/examples/3rdparty/opencv/opencv-linux-aarch64/include/
 SRC += $(wildcard log/*.c)
@@ -76,6 +77,7 @@ SRC += $(wildcard rtmp/*.c)
 SRC += $(wildcard httpc/*.c)
 SRC += $(wildcard lwsc/*.c)
 SRC += $(wildcard key/*.c)
+SRC += $(wildcard telemetry/*.c)
 
 all: clean $(EXEC)
 
