@@ -406,6 +406,9 @@ enum snd_id{
 	SND_UPLOAD_ACK_TIMEOUT,
 	SND_UPLOAD_SERVICE_BUSY,
 	SND_UPLOAD_GENERIC_REJECTED,
+	SND_SOS_SENDING,
+	SND_SOS_SENT,
+	SND_SOS_FAILED,
 };
 
 RK_S32 ao_set_other(RK_S32 s32SetVolume);
@@ -436,6 +439,8 @@ extern struct lws *wsi_voice ;
 int init_lwsc(void);
 void deinit_lwsc(void);
 bool lwsc_is_ready(void);
+bool lwsc_upload_notice_pending(void);
+int lwsc_queue_sos_alert(void);
 int lwsc_send_upload_notice(const char *cmd, const char *file, RK_U64 msgid,
                             const char *cmd_id);
 bool lwsc_voice_was_cancelled(void);

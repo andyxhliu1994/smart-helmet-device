@@ -34,11 +34,91 @@ unsigned int light_brightness_class = 0;
 unsigned int spk_volume_class = 0;
 bool powerkey_en = false;
 
+#define PHOTO_LONG_PRESS_MS 1000
+#define SOS_LONG_PRESS_MS 2000
+#define VIDEO_MAX_DURATION_MS 60000
+
+static pthread_mutex_t video_upload_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool video_uploading = false;
+
+struct video_upload_job {
+    char file_name[128];
+    char file_path[256];
+};
+
+static long long key_now_ms(void)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (long long)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+static bool video_upload_is_busy(void)
+{
+    pthread_mutex_lock(&video_upload_lock);
+    bool busy = video_uploading;
+    pthread_mutex_unlock(&video_upload_lock);
+    return busy;
+}
+
+static void *video_upload_task(void *arg)
+{
+    struct video_upload_job *job = (struct video_upload_job *)arg;
+    int result = upload_lwsc_with_cmd_id("upload_h264", job->file_name,
+                                          job->file_path, NULL);
+    if (result == 0) {
+        for (int i = 0; i < 60 && lwsc_upload_notice_pending(); i++)
+            usleep(100000);
+    }
+    free(job);
+    pthread_mutex_lock(&video_upload_lock);
+    video_uploading = false;
+    pthread_mutex_unlock(&video_upload_lock);
+    return NULL;
+}
+
+static void finish_button_video(void)
+{
+    struct video_upload_job *job = (struct video_upload_job *)calloc(1, sizeof(*job));
+    if (!job) {
+        discard_file_rec();
+        ao_play_snd(SND_UPLOAD_GENERIC_REJECTED);
+        return;
+    }
+    if (stop_file_rec_local(job->file_name, sizeof(job->file_name),
+                            job->file_path, sizeof(job->file_path)) != 0) {
+        free(job);
+        ao_play_snd(SND_UPLOAD_GENERIC_REJECTED);
+        return;
+    }
+    pthread_mutex_lock(&video_upload_lock);
+    video_uploading = true;
+    pthread_mutex_unlock(&video_upload_lock);
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, video_upload_task, job) != 0) {
+        pthread_mutex_lock(&video_upload_lock);
+        video_uploading = false;
+        pthread_mutex_unlock(&video_upload_lock);
+        free(job);
+        ao_play_snd(SND_UPLOAD_GENERIC_REJECTED);
+        return;
+    }
+    pthread_detach(thread);
+    ao_play_snd(SND_REC_VI_E);
+}
+
 void *key_event_task(void *arg)
 {
     fd_set readfds;
     bool button_pcm_started = false;
     bool button_h264_started = false;
+    bool photo_pressed = false;
+    bool photo_long_used = false;
+    bool sos_pressed = false;
+    bool sos_sent = false;
+    long long photo_down_ms = 0;
+    long long video_start_ms = 0;
+    long long sos_down_ms = 0;
     printf("成功监听 %d 个设备，正在等待输入...\n", num_devices);
 
     while ( !quit ) {
@@ -48,7 +128,8 @@ void *key_event_task(void *arg)
             if (fds[i] >= 0) 
                 FD_SET(fds[i], &readfds);
         }
-        int activity = select(max_fd + 1, &readfds, NULL, NULL, NULL);
+        struct timeval timeout = {.tv_sec = 0, .tv_usec = 100000};
+        int activity = select(max_fd + 1, &readfds, NULL, NULL, &timeout);
         if (activity < 0) {
             if (errno == EINTR) continue; // 被信号打断，继续循环
             perror("select 错误");
@@ -62,7 +143,7 @@ void *key_event_task(void *arg)
                 // 循环读取，直到读完缓冲区中的所有事件
                 while (read(fds[i], &ev, sizeof(struct input_event)) > 0) {
                     // 过滤掉多余的同步事件 (EV_SYN) ，只打印有效的输入类型
-                    if (ev.type != EV_SYN) {
+                    if (ev.type == EV_KEY && (ev.value == 0 || ev.value == 1)) {
                         printf("设备 %s 发生事件 -> 类型: %d, 代码: %d, 值: %d\n", 
                                device_paths[i], ev.type, ev.code, ev.value);
 
@@ -94,12 +175,24 @@ void *key_event_task(void *arg)
                                     ao_play_snd(SND_REC_AI_E);
                                 }
                             }
-                        }else if( ev.code == 61  ){//拍照  
-                            if( 0 == ev.value ){
-                                if (lwsc_platform_recording()) lwsc_interrupt_platform_recording();
-                                lwsc_interrupt_platform_photo();
-                                take_photo();
-                                ao_play_snd( SND_TAKEPHOTO );
+                        }else if( ev.code == 61  ){//短按拍照，长按录像
+                            if (ev.value == 1 && !photo_pressed) {
+                                photo_pressed = true;
+                                photo_long_used = false;
+                                photo_down_ms = key_now_ms();
+                            } else if (ev.value == 0 && photo_pressed) {
+                                photo_pressed = false;
+                                if (button_h264_started) {
+                                    button_h264_started = false;
+                                    finish_button_video();
+                                } else if (!photo_long_used) {
+                                    if (lwsc_platform_recording()) lwsc_interrupt_platform_recording();
+                                    if (!video_upload_is_busy() && !save_file && !take_photo_one) {
+                                        lwsc_interrupt_platform_photo();
+                                        take_photo();
+                                        ao_play_snd(SND_TAKEPHOTO);
+                                    }
+                                }
                             }
 
                         }else if( ev.code == 60  ){//灯
@@ -113,24 +206,52 @@ void *key_event_task(void *arg)
                                     system("echo 0 > /sys/devices/platform/pwm-light/hwmon/hwmon2/pwm1");
                                 ao_play_snd( SND_LED );
                             }
-                        }else if( ev.code == 59  ){//sos
-                            if( 1 == ev.value ){
-                                if (lwsc_platform_recording()) lwsc_interrupt_platform_recording();
-                                if (start_file_rec(FILE_VI_H264) == 0) {
-                                    button_h264_started = true;
-                                    ao_play_snd(SND_REC_VI_S);
+                        }else if( ev.code == 59  ){//长按 SOS，只上报告警
+                            if (ev.value == 1 && !sos_pressed) {
+                                sos_pressed = true;
+                                sos_sent = false;
+                                sos_down_ms = key_now_ms();
+                            } else if (ev.value == 0) {
+                                if (sos_pressed && !sos_sent &&
+                                    key_now_ms() - sos_down_ms >= SOS_LONG_PRESS_MS) {
+                                    sos_sent = true;
+                                    if (lwsc_queue_sos_alert() == 0)
+                                        ao_play_snd(SND_SOS_SENDING);
+                                    else
+                                        ao_play_snd(SND_SOS_FAILED);
                                 }
-                            }else{
-                                if (button_h264_started) {
-                                    button_h264_started = false;
-                                    stop_file_rec();
-                                    ao_play_snd(SND_REC_VI_E);
-                                }
+                                sos_pressed = false;
                             }
                         }
                     }
                 }
             }
+        }
+        long long now_ms = key_now_ms();
+        if (photo_pressed && !photo_long_used &&
+            now_ms - photo_down_ms >= PHOTO_LONG_PRESS_MS) {
+            photo_long_used = true;
+            if (lwsc_platform_recording()) lwsc_interrupt_platform_recording();
+            lwsc_interrupt_platform_photo();
+            if (!video_upload_is_busy() && !save_file && !take_photo_one &&
+                start_file_rec(FILE_VI_H264) == 0) {
+                button_h264_started = true;
+                video_start_ms = now_ms;
+                ao_play_snd(SND_REC_VI_S);
+            }
+        }
+        if (button_h264_started &&
+            now_ms - video_start_ms >= VIDEO_MAX_DURATION_MS) {
+            button_h264_started = false;
+            finish_button_video();
+        }
+        if (sos_pressed && !sos_sent &&
+            now_ms - sos_down_ms >= SOS_LONG_PRESS_MS) {
+            sos_sent = true;
+            if (lwsc_queue_sos_alert() == 0)
+                ao_play_snd(SND_SOS_SENDING);
+            else
+                ao_play_snd(SND_SOS_FAILED);
         }
     }
     RK_LOGW("key event task end");

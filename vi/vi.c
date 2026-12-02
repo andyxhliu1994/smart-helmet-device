@@ -6,12 +6,34 @@ extern int vi_iva_data( VIDEO_FRAME_INFO_S* stViFrame ) ;
 
 bool take_photo_one = false;
 
+static bool h264_has_parameterized_idr(const unsigned char *data, size_t length)
+{
+    bool has_sps = false;
+    bool has_pps = false;
+    bool has_idr = false;
+    for (size_t i = 0; i + 4 < length; i++) {
+        if (data[i] != 0 || data[i + 1] != 0) continue;
+        size_t header = 0;
+        if (data[i + 2] == 1) header = i + 3;
+        else if (i + 4 < length && data[i + 2] == 0 &&
+                 data[i + 3] == 1) header = i + 4;
+        if (!header || header >= length) continue;
+        unsigned int type = data[header] & 0x1f;
+        has_sps |= type == 7;
+        has_pps |= type == 8;
+        has_idr |= type == 5;
+        if (has_sps && has_pps && has_idr) return true;
+    }
+    return false;
+}
+
 void *VI_task(void *arg) {
 	(void)arg;
 	printf("========%s========\n", __func__);
 	void *pData = RK_NULL;
 	int loopCount = 0;
 	int s32Ret;
+	bool video_file_started = false;
 
 	VENC_STREAM_S stFrame;
 	stFrame.pstPack = (VENC_PACK_S*)malloc(sizeof(VENC_PACK_S));
@@ -33,9 +55,16 @@ void *VI_task(void *arg) {
 				rtsp_do_event(g_rtsplive);
 			}
 
-			if( save_file && ( FILE_VI_H264 == rawFarmeRecType ) ) {
-				fwrite( pData, d_len, 1, save_file);
-				fflush(save_file);
+			if (save_file && rawFarmeRecType == FILE_VI_H264) {
+				if (!video_file_started &&
+				    h264_has_parameterized_idr((const unsigned char *)pData, d_len))
+					video_file_started = true;
+				if (video_file_started) {
+					fwrite(pData, d_len, 1, save_file);
+					fflush(save_file);
+				}
+			} else {
+				video_file_started = false;
 			}
 
 			if( g_debug && ( FILE_VI_H264 == rawFarmeRecType ) ){

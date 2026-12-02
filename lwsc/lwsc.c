@@ -34,6 +34,19 @@ static unsigned int control_head = 0;
 static unsigned int control_count = 0;
 static bool platform_recording = false;
 static char platform_photo_cmd_id[96] = {0};
+static pthread_mutex_t sos_lock = PTHREAD_MUTEX_INITIALIZER;
+#define SOS_QUEUE_SIZE 4
+struct sos_alert {
+    char event_id[96];
+    long long queued_at_ms;
+    long long sent_at_ms;
+    long long retry_at_ms;
+    bool failure_announced;
+};
+static struct sos_alert sos_queue[SOS_QUEUE_SIZE];
+static unsigned int sos_head = 0;
+static unsigned int sos_count = 0;
+static unsigned int sos_sequence = 0;
 
 #define HELLO_ACK_TIMEOUT_SECONDS 5
 #define CONNECTION_TIMEOUT_SECONDS 8
@@ -43,6 +56,31 @@ static char platform_photo_cmd_id[96] = {0};
 #define DEVICE_APP_VERSION "1.2.0"
 
 #define LWSC_RECONNECT_SECONDS 10
+
+int lwsc_queue_sos_alert(void)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    pthread_mutex_lock(&sos_lock);
+    if (sos_count == SOS_QUEUE_SIZE) {
+        pthread_mutex_unlock(&sos_lock);
+        RK_LOGE("SOS queue full");
+        return -1;
+    }
+    struct sos_alert *alert = &sos_queue[(sos_head + sos_count) % SOS_QUEUE_SIZE];
+    memset(alert, 0, sizeof(*alert));
+    snprintf(alert->event_id, sizeof(alert->event_id), "%s-%lld-%u",
+             devSn, (long long)now.tv_sec * 1000 + now.tv_nsec / 1000000,
+             ++sos_sequence);
+    alert->queued_at_ms = rkipc_get_curren_time_ms();
+    char event_id[sizeof(alert->event_id)];
+    strcpy(event_id, alert->event_id);
+    sos_count++;
+    pthread_mutex_unlock(&sos_lock);
+    RK_LOGI("SOS queued: %s", event_id);
+    if (context) lws_cancel_service(context);
+    return 0;
+}
 
 int init_lws_create(void);
 int lwsc_reconnect(void);
@@ -360,6 +398,22 @@ static int ws_callback_cmd(struct lws *wsi, enum lws_callback_reasons reason,
                 cmd_hello_pending = false;
                 break;
             }
+            pthread_mutex_lock(&sos_lock);
+            if (hello_accepted && sos_count &&
+                !sos_queue[sos_head].sent_at_ms &&
+                rkipc_get_curren_time_ms() >= sos_queue[sos_head].retry_at_ms) {
+                char payload[160];
+                snprintf(payload, sizeof(payload),
+                         "{\"cmd\":\"sos\",\"event_id\":\"%s\"}",
+                         sos_queue[sos_head].event_id);
+                lws_send_message(wsi, payload);
+                sos_queue[sos_head].sent_at_ms = rkipc_get_curren_time_ms();
+                RK_LOGI("SOS sent: %s", sos_queue[sos_head].event_id);
+                pthread_mutex_unlock(&sos_lock);
+                lws_callback_on_writable(wsi);
+                break;
+            }
+            pthread_mutex_unlock(&sos_lock);
             char control_payload[sizeof(control_outbox[0])] = {0};
             bool more_control = false;
             pthread_mutex_lock(&control_lock);
@@ -430,6 +484,26 @@ static int ws_callback_cmd(struct lws *wsi, enum lws_callback_reasons reason,
                     break;
                 }
 
+                if (strcmp(cmd, "sos_ack") == 0) {
+                    cJSON *id = cJSON_GetObjectItem(pJsonRoot, "event_id");
+                    cJSON *status = cJSON_GetObjectItem(pJsonRoot, "status");
+                    enum snd_id prompt = SND_NULL;
+                    pthread_mutex_lock(&sos_lock);
+                    if (sos_count && cJSON_IsString(id) && cJSON_IsString(status) &&
+                        strcmp(id->valuestring, sos_queue[sos_head].event_id) == 0 &&
+                        (strcmp(status->valuestring, "accepted") == 0 ||
+                         strcmp(status->valuestring, "rejected") == 0)) {
+                        prompt = strcmp(status->valuestring, "accepted") == 0
+                            ? SND_SOS_SENT : SND_SOS_FAILED;
+                        sos_head = (sos_head + 1) % SOS_QUEUE_SIZE;
+                        sos_count--;
+                    }
+                    pthread_mutex_unlock(&sos_lock);
+                    if (prompt != SND_NULL) ao_play_snd(prompt);
+                    cJSON_Delete(pJsonRoot);
+                    break;
+                }
+
                 if (strcmp(cmd, "ack") == 0) {
                     cJSON *id = cJSON_GetObjectItem(pJsonRoot, "msgid");
                     cJSON *status = cJSON_GetObjectItem(pJsonRoot, "status");
@@ -453,7 +527,10 @@ static int ws_callback_cmd(struct lws *wsi, enum lws_callback_reasons reason,
                                  (strcmp(error_code->valuestring, "FILE_NOT_FOUND") == 0 ||
                                   strcmp(error_code->valuestring, "INVALID_FILE") == 0))
                             prompt = strcmp(pending_upload_cmd, "upload_jpeg") == 0
-                                ? SND_UPLOAD_PHOTO_REJECTED : SND_UPLOAD_AUDIO_REJECTED;
+                                ? SND_UPLOAD_PHOTO_REJECTED
+                                : strcmp(pending_upload_cmd, "upload_pcm") == 0
+                                    ? SND_UPLOAD_AUDIO_REJECTED
+                                    : SND_UPLOAD_GENERIC_REJECTED;
                         else
                             prompt = SND_UPLOAD_GENERIC_REJECTED;
                         pending_notice[0] = '\0';
@@ -697,6 +774,26 @@ void *lws_task(void *arg) {
             pthread_mutex_unlock(&control_lock);
             if (control_ready && hello_accepted && wsi_cmd)
                 lws_callback_on_writable(wsi_cmd);
+            bool sos_ready = false;
+            bool sos_failed = false;
+            pthread_mutex_lock(&sos_lock);
+            if (sos_count) {
+                struct sos_alert *alert = &sos_queue[sos_head];
+                if (!alert->failure_announced &&
+                    now_ms - alert->queued_at_ms >= 5000) {
+                    alert->failure_announced = true;
+                    sos_failed = true;
+                }
+                if (alert->sent_at_ms && now_ms - alert->sent_at_ms >= 5000) {
+                    alert->sent_at_ms = 0;
+                    alert->retry_at_ms = now_ms + 10000;
+                }
+                sos_ready = !alert->sent_at_ms && now_ms >= alert->retry_at_ms;
+            }
+            pthread_mutex_unlock(&sos_lock);
+            if (sos_failed) ao_play_snd(SND_SOS_FAILED);
+            if (sos_ready && hello_accepted && wsi_cmd)
+                lws_callback_on_writable(wsi_cmd);
             pthread_mutex_lock(&voice_lock);
             if (voice_active && voice_end_at &&
                 time(NULL) - voice_end_at >= VOICE_END_TIMEOUT_SECONDS &&
@@ -733,6 +830,12 @@ void *lws_task(void *arg) {
         notice_waiting_ack = false;
         notice_sent_at = 0;
         pthread_mutex_unlock(&notice_lock);
+        pthread_mutex_lock(&sos_lock);
+        if (sos_count) {
+            sos_queue[sos_head].sent_at_ms = 0;
+            sos_queue[sos_head].retry_at_ms = 0;
+        }
+        pthread_mutex_unlock(&sos_lock);
         pthread_mutex_lock(&voice_lock);
         voice_active = false;
         voice_cancelled = true;
@@ -856,6 +959,14 @@ bool lwsc_is_ready(void)
 {
     return hello_accepted && voice_connected && wsi_cmd && wsi_voice &&
            !lws_reconnect_requested;
+}
+
+bool lwsc_upload_notice_pending(void)
+{
+    pthread_mutex_lock(&notice_lock);
+    bool pending = pending_notice[0] != '\0';
+    pthread_mutex_unlock(&notice_lock);
+    return pending;
 }
 
 int lwsc_send_upload_notice(const char *cmd, const char *file, RK_U64 msgid,

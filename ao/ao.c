@@ -350,6 +350,9 @@ int ao_play_snd( enum snd_id snd )
 		case SND_UPLOAD_ACK_TIMEOUT: file_name = "upload_ack_timeout.pcm"; break;
 		case SND_UPLOAD_SERVICE_BUSY: file_name = "upload_service_busy.pcm"; break;
 		case SND_UPLOAD_GENERIC_REJECTED: file_name = "upload_generic_rejected.pcm"; break;
+		case SND_SOS_SENDING: file_name = "sos_sending.pcm"; break;
+		case SND_SOS_SENT: file_name = "sos_sent.pcm"; break;
+		case SND_SOS_FAILED: file_name = "sos_failed.pcm"; break;
 		default: file_name = "di.pcm";break;			
 	}
 	if( file_name == NULL )
