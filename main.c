@@ -10,6 +10,7 @@
 #include "httpc.h"
 #include "lwsc.h"
 #include "key.h"
+#include "telemetry.h"
 
 #define POWERON_PROMPT_MARKER "/tmp/helmet_poweron_prompted"
 bool protocol_only_mode = false;
@@ -52,10 +53,12 @@ int main(int argc, char *argv[]) {
 	/* 仅供联调：验证设备自身的 WebSocket 链路，不占用摄像头/音频/按键。 */
 	if (getenv("HELMET_PROTOCOL_ONLY") && strcmp(getenv("HELMET_PROTOCOL_ONLY"), "1") == 0) {
 		protocol_only_mode = true;
+		init_telemetry();
 		init_httpc();
 		init_lwsc();
 		while (!quit) sleep(1);
 		deinit_lwsc();
+		deinit_telemetry();
 		deinit_httpc();
 		deinit_common();
 		return 0;
@@ -114,6 +117,7 @@ int main(int argc, char *argv[]) {
 	startup_trace("init_keys_done", 0);
 
 	if(  0 == check_network() ){
+		init_telemetry();
 		init_rtsp();
 		init_httpc();
 		init_lwsc();
@@ -142,6 +146,7 @@ int main(int argc, char *argv[]) {
 	deinit_rtmp(0);
 	deinit_httpc();
 	deinit_lwsc();
+	deinit_telemetry();
 
 	/*********************************************** */
 	RK_MPI_SYS_Exit();

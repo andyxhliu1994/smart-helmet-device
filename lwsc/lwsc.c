@@ -1,5 +1,6 @@
 #include "lwsc.h"
 #include "rtmp.h"
+#include "telemetry.h"
 
 struct lws_context *context = NULL;
 struct lws *wsi_cmd = NULL;
@@ -47,6 +48,9 @@ static struct sos_alert sos_queue[SOS_QUEUE_SIZE];
 static unsigned int sos_head = 0;
 static unsigned int sos_count = 0;
 static unsigned int sos_sequence = 0;
+static char pending_device_status[512] = {0};
+static long long last_device_status_ms = 0;
+static long long hello_accepted_at_ms = 0;
 
 #define HELLO_ACK_TIMEOUT_SECONDS 5
 #define CONNECTION_TIMEOUT_SECONDS 8
@@ -56,6 +60,39 @@ static unsigned int sos_sequence = 0;
 #define DEVICE_APP_VERSION "1.2.0"
 
 #define LWSC_RECONNECT_SECONDS 10
+#define DEVICE_STATUS_INTERVAL_MS 60000
+#define DEVICE_STATUS_INITIAL_DELAY_MS 2000
+
+static void prepare_device_status(void)
+{
+    struct telemetry_snapshot snapshot;
+    telemetry_get_snapshot(&snapshot);
+    cJSON *json = cJSON_CreateObject();
+    cJSON *location = cJSON_CreateObject();
+    if (!json || !location) {
+        cJSON_Delete(json);
+        cJSON_Delete(location);
+        return;
+    }
+    cJSON_AddStringToObject(json, "cmd", "device_status");
+    if (snapshot.battery_valid)
+        cJSON_AddNumberToObject(json, "battery_percent", snapshot.battery_percent);
+    if (snapshot.charging_valid)
+        cJSON_AddBoolToObject(json, "charging", snapshot.charging);
+    cJSON_AddBoolToObject(location, "valid", snapshot.location_valid);
+    if (snapshot.location_valid) {
+        cJSON_AddNumberToObject(location, "latitude", snapshot.latitude);
+        cJSON_AddNumberToObject(location, "longitude", snapshot.longitude);
+    }
+    cJSON_AddItemToObject(json, "location", location);
+    char *payload = cJSON_PrintUnformatted(json);
+    if (payload) {
+        if (strlen(payload) < sizeof(pending_device_status))
+            strcpy(pending_device_status, payload);
+        free(payload);
+    }
+    cJSON_Delete(json);
+}
 
 int lwsc_queue_sos_alert(void)
 {
@@ -445,8 +482,14 @@ static int ws_callback_cmd(struct lws *wsi, enum lws_callback_reasons reason,
             if (hello_accepted && pending_voice_status[0]) {
                 lws_send_message(wsi, pending_voice_status);
                 pending_voice_status[0] = '\0';
+                pthread_mutex_unlock(&voice_lock);
+                break;
             }
             pthread_mutex_unlock(&voice_lock);
+            if (hello_accepted && pending_device_status[0]) {
+                lws_send_message(wsi, pending_device_status);
+                pending_device_status[0] = '\0';
+            }
             break;
         }
 
@@ -468,6 +511,8 @@ static int ws_callback_cmd(struct lws *wsi, enum lws_callback_reasons reason,
                     cJSON *error_code = cJSON_GetObjectItem(pJsonRoot, "error_code");
                     hello_accepted = status && cJSON_IsString(status) &&
                                      strcmp(status->valuestring, "accepted") == 0;
+                    hello_accepted_at_ms = hello_accepted
+                        ? rkipc_get_curren_time_ms() : 0;
                     hello_sent_ms = 0;
                     if (!hello_accepted) {
                         RK_LOGE("hello rejected: %s", error_code && cJSON_IsString(error_code)
@@ -807,6 +852,16 @@ void *lws_task(void *arg) {
             pthread_mutex_unlock(&voice_lock);
             if (voice_status_ready && hello_accepted && wsi_cmd)
                 lws_callback_on_writable(wsi_cmd);
+            if (hello_accepted && wsi_cmd &&
+                ((!last_device_status_ms && hello_accepted_at_ms &&
+                  now_ms - hello_accepted_at_ms >= DEVICE_STATUS_INITIAL_DELAY_MS) ||
+                 (last_device_status_ms &&
+                  now_ms - last_device_status_ms >= DEVICE_STATUS_INTERVAL_MS))) {
+                prepare_device_status();
+                last_device_status_ms = now_ms;
+            }
+            if (pending_device_status[0] && hello_accepted && wsi_cmd)
+                lws_callback_on_writable(wsi_cmd);
         }
 
         if (context)
@@ -819,6 +874,9 @@ void *lws_task(void *arg) {
         voice_connected = false;
         hello_sent_ms = 0;
         connect_started_ms = 0;
+        pending_device_status[0] = '\0';
+        last_device_status_ms = 0;
+        hello_accepted_at_ms = 0;
         lwsc_interrupt_platform_recording();
         pthread_mutex_lock(&control_lock);
         platform_photo_cmd_id[0] = '\0';
