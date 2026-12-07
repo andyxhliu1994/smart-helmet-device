@@ -32,6 +32,9 @@ start_process() {
 
 main() {
     log_msg "=== helmet 进程监测脚本启动 ==="
+    if [ -f /oem/helmet/time_sync.sh ]; then
+        sh /oem/helmet/time_sync.sh >> /tmp/helmet_time_sync.log 2>&1 &
+    fi
     while true; do
         if ! check_process; then
             start_process
