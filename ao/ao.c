@@ -264,33 +264,40 @@ RK_S32 deinit_ao()
 
 CircularBuffer ao_play_cb;
 CircularBuffer ao_voice_cb;
-bool ao_playing = false;
-bool ao_playing_voice = false;
+CircularBuffer ao_speaker_cb;
+std::atomic_bool ao_playing{false};
+std::atomic_bool ao_playing_voice{false};
 
-void *ao_play_task(void *arg) {
-    bool voice_task = arg != NULL;
+static void *ao_play_task(void *arg) {
+    enum ao_play_mode mode = static_cast<enum ao_play_mode>((intptr_t)arg);
+    bool voice_task = mode == AO_PLAY_VOICE;
+    bool speaker_task = mode == AO_PLAY_SPEAKER;
     printf("ao pcm play task start\n");
     uint8_t read_data[FIXED_READ_LENGTH] ={0};
     RK_U64 timeStamp = 0;
     AUDIO_FRAME_S frame;
 	RK_S32 s32MilliSec = -1;
     RK_U64 i = 0;
-    CircularBuffer *buffer = voice_task ? &ao_voice_cb : &ao_play_cb;
+    CircularBuffer *buffer = &ao_play_cb;
+    if (voice_task) buffer = &ao_voice_cb;
+    if (speaker_task) buffer = &ao_speaker_cb;
 
     while( !quit ){
 		if (voice_task && lwsc_voice_was_cancelled()) break;
-		if (!voice_task && lwsc_voice_is_active()) break;
+		if (mode == AO_PLAY_LOCAL &&
+            (lwsc_voice_is_active() || lwsc_speaker_is_active())) break;
+        if (speaker_task && !lwsc_speaker_is_active()) break;
 		if (voice_task && !lwsc_voice_is_active() &&
 		    buffered_audio_bytes(buffer) == 0) break;
 
-		if( i > 30 ){
+		if( !speaker_task && i > 30 ){
 			printf("ao play task no data timeout\n");
 			break;
 		}
         RK_S32 ret = read_from_buffer(buffer, read_data, FIXED_READ_LENGTH );
         if( ret == -1 ){
-			if (!voice_task) break;
-			i++;
+			if (mode == AO_PLAY_LOCAL) break;
+			if (voice_task) i++;
             memset(read_data, 0, FIXED_READ_LENGTH );
         }else{
 			i=0;
@@ -322,17 +329,32 @@ void *ao_play_task(void *arg) {
         // Slightly outpace the 20 ms audio period; AO blocks when its queue is full.
         usleep(1000 * 18);
     }
-	ao_playing = false;
 	ao_playing_voice = false;
-    if (!voice_task) lwsc_voice_start_if_ready();
+	ao_playing = false;
+    lwsc_voice_start_if_ready();
     printf("ao pcm play task end\n");
  
     return NULL;
 }
 
+bool ao_start_player(enum ao_play_mode mode)
+{
+    bool idle = false;
+    if (!ao_playing.compare_exchange_strong(idle, true)) return false;
+    ao_playing_voice = mode == AO_PLAY_VOICE;
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, ao_play_task, (void *)(intptr_t)mode) == 0) {
+        pthread_detach(thread);
+        return true;
+    }
+    ao_playing_voice = false;
+    ao_playing = false;
+    return false;
+}
+
 int ao_play_snd( enum snd_id snd )
 {
-	if (lwsc_voice_is_active()) return -1;
+	if (lwsc_voice_is_active() || lwsc_speaker_is_active()) return -1;
 	char conf_file_path[128] = {0};
 	const char* file_name = NULL;
 	switch( (int)snd ){
@@ -372,7 +394,7 @@ int ao_play_snd( enum snd_id snd )
     char buf[BUFFER_SIZE] = {0};
     int bytes_read = 0;
     while ((bytes_read = fread(buf, 1, BUFFER_SIZE, f)) > 0) {
-		if (lwsc_voice_is_active() ||
+		if (lwsc_voice_is_active() || lwsc_speaker_is_active() ||
 		    write_to_buffer(&ao_play_cb, (uint8_t*)buf, bytes_read) != 0) {
 			fclose(f);
 			return -2;
@@ -385,18 +407,11 @@ int ao_play_snd( enum snd_id snd )
 		return -2;
     }
 	fclose(f);
-	if (lwsc_voice_is_active()) {
+	if (lwsc_voice_is_active() || lwsc_speaker_is_active()) {
 		init_buffer(&ao_play_cb);
 		return -1;
 	}
 
-	if( false == ao_playing ){
-		pthread_t ao_thread;
-		ao_playing = true;
-		ao_playing_voice = false;
-		if (pthread_create(&ao_thread, NULL, ao_play_task, NULL) == 0)
-			pthread_detach(ao_thread);
-		else ao_playing = false;
-	}
+	if (!ao_playing) ao_start_player(AO_PLAY_LOCAL);
 	return 0;
 }

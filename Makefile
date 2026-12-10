@@ -79,6 +79,16 @@ SRC += $(wildcard lwsc/*.c)
 SRC += $(wildcard key/*.c)
 SRC += $(wildcard telemetry/*.c)
 
+# Supply a cross-built FFmpeg prefix to enable H.264 + G.711 A-law over RTMP.
+ifneq ($(strip $(RTMP_FFMPEG_PREFIX)),)
+INC_FLAGS += -I$(RTMP_FFMPEG_PREFIX)/include
+SIMPLE_PKG_CONF_OPTS += -DHELMET_RTMP_AVFORMAT
+SIMPLE_LD_FLAGS += $(RTMP_FFMPEG_PREFIX)/lib/libavformat.a \
+                   $(RTMP_FFMPEG_PREFIX)/lib/libavcodec.a \
+                   $(RTMP_FFMPEG_PREFIX)/lib/libswresample.a \
+                   $(RTMP_FFMPEG_PREFIX)/lib/libavutil.a -lm -lpthread
+endif
+
 all: clean $(EXEC)
 
 $(EXEC): $(SRC)

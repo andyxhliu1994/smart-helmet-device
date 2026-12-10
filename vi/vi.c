@@ -80,7 +80,8 @@ void *VI_task(void *arg) {
 					stFrame.pstPack->DataType.enH264EType == H264E_NALU_ISLICE;
 				rtmp_write_video_frame(0, (unsigned char*)pData,
 				                       stFrame.pstPack->u32Len,
-				                       stFrame.pstPack->u64PTS, key_frame);
+				                       stFrame.pstPack->u64PTS, key_frame,
+				                       h264_has_parameterized_idr((const unsigned char *)pData, d_len));
 			}
 
 			s32Ret = RK_MPI_VENC_ReleaseStream( H264_VENC_CHN, &stFrame);

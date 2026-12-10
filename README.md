@@ -27,3 +27,17 @@
 首次提交来自项目交接源码副本，并与检查时设备上运行的可执行文件校验一致，作为后续维护的原始基线。
 
 设备配置中包含历史测试服务地址，部署前应按实际环境检查并更新。
+
+## 构建带音频的 RTMP 版本
+
+用与设备端相同的 ARM64 工具链构建 FFmpeg 7.1.5 静态库。在 FFmpeg
+的交叉编译配置中启用 FLV 复用器、RTMP/TCP 协议、`pcm_alaw` 编码器和
+`libswresample`。将安装前缀传给设备端 Makefile：
+
+```sh
+make RK_SDK_ROOT=/path/to/rv1126b RTMP_FFMPEG_PREFIX=/path/to/ffmpeg-install
+```
+
+带音频的构建仍通过现有 `start_rtmp` 和 `stop_rtmp` 命令控制，向配置的
+RTMP 地址发送 H.264 和 8 kHz 单声道 G.711 A-law。未指定
+`RTMP_FFMPEG_PREFIX` 时保留原 H.264 视频推流。

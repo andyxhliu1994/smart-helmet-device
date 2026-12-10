@@ -5,13 +5,25 @@
 #include "rtmp.h"
 
 static int g_rtmp_enable[3] = {0, 0, 0};
+#ifdef HELMET_RTMP_AVFORMAT
+#include "rtmp_avformat.h"
+#else
 static VideoParam g_video_param;
+#endif
 static pthread_mutex_t g_rtmp_mutex = PTHREAD_MUTEX_INITIALIZER;
 static bool g_rtmp_requested = false;
 static bool g_rtmp_initialized = false;
 static time_t g_rtmp_retry_at = 0;
 static int g_rtmp_failures = 0;
 static char g_rtmp_url[256] = {0};
+
+static void close_rtmp(void) {
+#ifdef HELMET_RTMP_AVFORMAT
+    rtmp_avformat_close();
+#else
+    rkmuxer_deinit(3);
+#endif
+}
 
 int rtmp_request_start(void) {
     const char *marker = strstr(rtmpServerUrl, "{sn}");
@@ -42,7 +54,7 @@ void rtmp_request_stop(void) {
     pthread_mutex_lock(&g_rtmp_mutex);
     g_rtmp_requested = false;
     g_rtmp_enable[0] = 0;
-    if (g_rtmp_initialized) rkmuxer_deinit(3);
+    if (g_rtmp_initialized) close_rtmp();
     g_rtmp_initialized = false;
     g_rtmp_failures = 0;
     pthread_mutex_unlock(&g_rtmp_mutex);
@@ -58,7 +70,7 @@ bool rtmp_is_streaming(void) {
 void rtmp_tick(void) {
     pthread_mutex_lock(&g_rtmp_mutex);
     if (g_rtmp_initialized && !g_rtmp_enable[0]) {
-        rkmuxer_deinit(3);
+        close_rtmp();
         g_rtmp_initialized = false;
     }
     bool retry = g_rtmp_requested && !g_rtmp_initialized &&
@@ -76,6 +88,9 @@ int init_rtmp(int id ) {
     }
 	RK_LOGI("begin\n");
 
+#ifdef HELMET_RTMP_AVFORMAT
+    int ret = rtmp_avformat_open(g_rtmp_url);
+#else
 	// set g_video_param
 	memset(&g_video_param, 0, sizeof(g_video_param));
 	g_video_param.level = 52;
@@ -89,17 +104,9 @@ int init_rtmp(int id ) {
     //g_video_param.profile = 100;//"high"
 	//g_video_param.profile = 66;//"baseline"
 	memcpy(g_video_param.format, "NV12", strlen("NV12"));
-	// set g_audio_param
-	// g_audio_param.channels = rk_param_get_int("audio.0:channels", 2);
-	// g_audio_param.sample_rate = rk_param_get_int("audio.0:sample_rate", 16000);
-	// g_audio_param.frame_size = rk_param_get_int("audio.0:frame_size", 1024);
-	// const char *format = rk_param_get_string("audio.0:format", NULL);
-	// if (format)
-	// 	memcpy(g_audio_param.format, format, strlen(format));
-	// const char *codec = rk_param_get_string("audio.0:encode_type", NULL);
-	// if (codec)
-	// 	memcpy(g_audio_param.codec, codec, strlen(codec));
-	int ret = rkmuxer_init(id + 3, "flv", g_rtmp_url, &g_video_param, NULL);
+    char format[] = "flv";
+    int ret = rkmuxer_init(id + 3, format, g_rtmp_url, &g_video_param, NULL);
+#endif
 	if (ret == 0) {
 		g_rtmp_enable[id] = 1;
 		g_rtmp_initialized = true;
@@ -115,23 +122,24 @@ int init_rtmp(int id ) {
 
 int deinit_rtmp(int id) {
     if (id != 0) return -1;
-	RK_LOGI("begin\n");
-	pthread_mutex_lock(&g_rtmp_mutex);
-	g_rtmp_requested = false;
-	g_rtmp_enable[id] = 0;
-	if (g_rtmp_initialized) rkmuxer_deinit(id + 3);
-	g_rtmp_initialized = false;
-	pthread_mutex_unlock(&g_rtmp_mutex);
-	RK_LOGI("end\n");
-
-	return 0;
+    rtmp_request_stop();
+    return 0;
 }
 
 int rtmp_write_video_frame(int id, unsigned char *buffer, unsigned int buffer_size,
-                              int64_t present_time, int key_frame) {
+                              int64_t present_time, int key_frame, bool stream_header) {
 	int ret = 0;
 	pthread_mutex_lock(&g_rtmp_mutex);
 	if (g_rtmp_enable[id]) {
+#ifdef HELMET_RTMP_AVFORMAT
+        ret = rtmp_avformat_video(buffer, buffer_size, present_time, key_frame, stream_header);
+        if (ret < 0) {
+            RK_LOGE("RTMP video write failed: %d", ret);
+            g_rtmp_enable[id] = 0;
+            g_rtmp_retry_at = time(NULL) + 10;
+        }
+#else
+        (void)stream_header;
 		ret = rkmuxer_write_video_frame(id + 3, buffer, buffer_size, present_time, key_frame);
 		if (ret == 0) g_rtmp_failures = 0;
 		else if (++g_rtmp_failures >= mainStreamFps * 10) {
@@ -139,6 +147,7 @@ int rtmp_write_video_frame(int id, unsigned char *buffer, unsigned int buffer_si
 			g_rtmp_enable[id] = 0;
 			g_rtmp_retry_at = time(NULL) + 10;
 		}
+#endif
 	}
 	pthread_mutex_unlock(&g_rtmp_mutex);
 
@@ -147,11 +156,23 @@ int rtmp_write_video_frame(int id, unsigned char *buffer, unsigned int buffer_si
 
 int rtmp_write_audio_frame(int id, unsigned char *buffer, unsigned int buffer_size,
                               int64_t present_time) {
-	int ret = 0;
-	if (g_rtmp_enable[id]) {
-		pthread_mutex_lock(&g_rtmp_mutex);
-		ret = rkmuxer_write_audio_frame(id + 3, buffer, buffer_size, present_time);
-		pthread_mutex_unlock(&g_rtmp_mutex);
-	}
-	return ret;
+    int ret = 0;
+#ifdef HELMET_RTMP_AVFORMAT
+    pthread_mutex_lock(&g_rtmp_mutex);
+    if (g_rtmp_enable[id]) {
+        ret = rtmp_avformat_audio(buffer, buffer_size, present_time);
+        if (ret < 0) {
+            RK_LOGE("RTMP audio write failed: %d", ret);
+            g_rtmp_enable[id] = 0;
+            g_rtmp_retry_at = time(NULL) + 10;
+        }
+    }
+    pthread_mutex_unlock(&g_rtmp_mutex);
+#else
+    (void)id;
+    (void)buffer;
+    (void)buffer_size;
+    (void)present_time;
+#endif
+    return ret;
 }

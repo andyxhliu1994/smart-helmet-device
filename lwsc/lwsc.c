@@ -5,6 +5,18 @@
 struct lws_context *context = NULL;
 struct lws *wsi_cmd = NULL;
 struct lws *wsi_voice = NULL;
+static struct lws *wsi_speaker;
+static std::atomic_bool speaker_active{false};
+static char speaker_start_id[96];
+static char speaker_path[128];
+static void start_speaker(const char *id);
+static void stop_speaker(void);
+
+bool lwsc_speaker_is_active(void)
+{
+    return speaker_active;
+}
+
 static pthread_t lws_thread;
 static bool lws_thread_started = false;
 static volatile bool lws_stop = false;
@@ -277,6 +289,16 @@ static void handle_platform_command(const char *cmd, cJSON *root)
         if (take_photo() != 0) lwsc_interrupt_platform_photo();
         return;
     }
+    if (strcmp(cmd, "start_speaker") == 0) {
+        start_speaker(id);
+        return;
+    }
+    if (strcmp(cmd, "stop_speaker") == 0) {
+        queue_command_ack(id, "accepted", NULL);
+        stop_speaker();
+        queue_command_result(id, cmd, "success", NULL, NULL);
+        return;
+    }
     if (strcmp(cmd, "start_rtmp") == 0) {
         queue_command_ack(id, "accepted", NULL);
         int result = rtmp_request_start();
@@ -385,14 +407,7 @@ static void start_voice_player_locked(void)
     int bytes = buffered_audio_bytes(&ao_voice_cb);
     // Buffer about 300 ms before starting to absorb initial network jitter.
     if (bytes < FRAME_BYTES * 15 && !(voice_end_at && bytes > 0)) return;
-    pthread_t ao_thread;
-    ao_playing = true;
-    ao_playing_voice = true;
-    if (pthread_create(&ao_thread, NULL, ao_play_task, (void *)1) == 0)
-        pthread_detach(ao_thread);
-    else {
-        ao_playing = false;
-        ao_playing_voice = false;
+    if (!ao_start_player(AO_PLAY_VOICE) && !ao_playing) {
         queue_voice_status_locked(active_voice_id, "failed", "INTERNAL_ERROR");
         voice_active = false;
     }
@@ -401,7 +416,10 @@ static void start_voice_player_locked(void)
 void lwsc_voice_start_if_ready(void)
 {
     pthread_mutex_lock(&voice_lock);
-    start_voice_player_locked();
+    if (speaker_active && buffered_audio_bytes(&ao_speaker_cb) >= FRAME_BYTES * 3)
+        ao_start_player(AO_PLAY_SPEAKER);
+    else
+        start_voice_player_locked();
     pthread_mutex_unlock(&voice_lock);
 }
 
@@ -597,7 +615,7 @@ static int ws_callback_cmd(struct lws *wsi, enum lws_callback_reasons reason,
                     if (cJSON_IsString(id) && id->valuestring && id->valuestring[0] &&
                         strlen(id->valuestring) < sizeof(active_voice_id)) {
                         pthread_mutex_lock(&voice_lock);
-                        if (protocol_only_mode || voice_active || ao_playing_voice) {
+                        if (protocol_only_mode || wsi_speaker || speaker_start_id[0] || voice_active || ao_playing_voice) {
                             queue_voice_status_locked(id->valuestring, "failed", "PLAYER_BUSY");
                         } else if (!cJSON_IsString(format) || strcmp(format->valuestring, "pcm_s16le") != 0 ||
                                    !cJSON_IsNumber(rate) || rate->valueint != 16000 ||
@@ -738,10 +756,107 @@ static int ws_callback_voice(struct lws *wsi, enum lws_callback_reasons reason,
     }
     return 0;
 }
+static int16_t decode_alaw(uint8_t code)
+{
+    code ^= 0x55;
+    int segment = (code >> 4) & 7;
+    int magnitude = ((code & 15) << 4) + 8;
+    if (segment) magnitude = (magnitude + 256) << (segment - 1);
+    return (code & 0x80) ? magnitude : -magnitude;
+}
+
+static void stop_speaker(void)
+{
+    speaker_active = false;
+    init_buffer(&ao_speaker_cb);
+    if (speaker_start_id[0]) {
+        queue_command_result(speaker_start_id, "start_speaker", "failed",
+                             "SPEAKER_DISCONNECTED", NULL);
+        speaker_start_id[0] = '\0';
+    }
+    if (wsi_speaker)
+        lws_set_timeout(wsi_speaker, PENDING_TIMEOUT_USER_OK, LWS_TO_KILL_ASYNC);
+}
+
+static int ws_callback_speaker(struct lws *wsi, enum lws_callback_reasons reason,
+                               void *user, void *in, size_t len)
+{
+    (void)user;
+    switch (reason) {
+    case LWS_CALLBACK_CLIENT_ESTABLISHED:
+        if (!speaker_start_id[0]) return -1;
+        speaker_active = true;
+        queue_command_result(speaker_start_id, "start_speaker", "success", NULL, NULL);
+        speaker_start_id[0] = '\0';
+        break;
+    case LWS_CALLBACK_CLIENT_RECEIVE:
+        if (!speaker_active || !lws_frame_is_binary(wsi) || !len) break;
+        {
+            const uint8_t *bytes = static_cast<const uint8_t *>(in);
+            // Keep at most 240 ms of PCM, dropping oldest audio on bursts.
+            const size_t max_samples = FRAME_BYTES * 12 / 4;
+            if (len > max_samples) {
+                bytes += len - max_samples;
+                len = max_samples;
+            }
+            int16_t pcm[max_samples * 2];
+            for (size_t i = 0; i < len; ++i) {
+                pcm[i * 2] = decode_alaw(bytes[i]);
+                pcm[i * 2 + 1] = pcm[i * 2];
+            }
+            uint8_t discard[FRAME_BYTES];
+            while (buffered_audio_bytes(&ao_speaker_cb) + len * 4 > FRAME_BYTES * 12)
+                read_from_buffer(&ao_speaker_cb, discard, sizeof(discard));
+            write_to_buffer(&ao_speaker_cb, reinterpret_cast<uint8_t *>(pcm), len * 4);
+            lwsc_voice_start_if_ready();
+        }
+        break;
+    case LWS_CALLBACK_CLIENT_CONNECTION_ERROR:
+    case LWS_CALLBACK_CLIENT_CLOSED:
+        wsi_speaker = NULL;
+        stop_speaker();
+        break;
+    default:
+        break;
+    }
+    return 0;
+}
+
+static void start_speaker(const char *id)
+{
+    pthread_mutex_lock(&voice_lock);
+    bool busy = voice_active || ao_playing_voice;
+    pthread_mutex_unlock(&voice_lock);
+    if (wsi_speaker || speaker_start_id[0] || busy) {
+        queue_command_ack(id, "rejected", "DEVICE_BUSY");
+        return;
+    }
+    int path_len = snprintf(speaker_path, sizeof(speaker_path), "/%s/speaker", devSn);
+    if (protocol_only_mode || aoSampleRate != 16000 || !devSn[0] ||
+        path_len < 0 || path_len >= (int)sizeof(speaker_path)) {
+        queue_command_ack(id, "rejected", "EXECUTION_FAILED");
+        return;
+    }
+    init_buffer(&ao_speaker_cb);
+    queue_command_ack(id, "accepted", NULL);
+    strcpy(speaker_start_id, id);
+    struct lws_client_connect_info info = {};
+    info.context = context;
+    info.address = wsServerAddr;
+    info.port = wsServerPort;
+    info.path = speaker_path;
+    info.host = lws_canonical_hostname(context);
+    info.origin = "origin";
+    info.protocol = "speaker";
+    info.pwsi = &wsi_speaker;
+    if (!lws_client_connect_via_info(&info)) stop_speaker();
+}
+
 // 协议列表
 static struct lws_protocols protocols[] = {
     {"cmd", ws_callback_cmd, 0,1024*5,},
     {"voice", ws_callback_voice, 0,FRAME_BYTES*3,},   
+    {"speaker", ws_callback_speaker, 0, 1920,},
     { NULL, NULL, 0, 0 } /* 结尾 */
 };
 
@@ -864,8 +979,10 @@ void *lws_task(void *arg) {
                 lws_callback_on_writable(wsi_cmd);
         }
 
+        stop_speaker();
         if (context)
             lws_context_destroy(context);
+        wsi_speaker = NULL;
         context = NULL;
         wsi_cmd = NULL;
         wsi_voice = NULL;

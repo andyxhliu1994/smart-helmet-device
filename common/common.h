@@ -2,6 +2,7 @@
 #ifndef _COMMON_H_
 #define _COMMON_H_
 
+#include <atomic>
 #include <errno.h>
 #include <pthread.h>
 #include <signal.h>
@@ -381,8 +382,8 @@ typedef struct {
 } CircularBuffer;
 extern CircularBuffer ao_play_cb;
 extern CircularBuffer ao_voice_cb;
-extern bool ao_playing ;
-extern bool ao_playing_voice;
+extern std::atomic_bool ao_playing;
+extern std::atomic_bool ao_playing_voice;
 extern bool protocol_only_mode;
 
 enum snd_id{
@@ -413,7 +414,10 @@ enum snd_id{
 };
 
 RK_S32 ao_set_other(RK_S32 s32SetVolume);
-void *ao_play_task(void *arg);
+enum ao_play_mode { AO_PLAY_LOCAL, AO_PLAY_VOICE, AO_PLAY_SPEAKER };
+bool ao_start_player(enum ao_play_mode mode);
+extern CircularBuffer ao_speaker_cb;
+bool lwsc_speaker_is_active(void);
 int ao_play_snd( enum snd_id snd );
 bool lwsc_voice_is_active(void);
 void lwsc_voice_start_if_ready(void);

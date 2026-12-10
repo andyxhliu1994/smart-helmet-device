@@ -1,4 +1,5 @@
 #include "ai.h"
+#include "rtmp.h"
 
 static void *AI_task(void *arg) {
 
@@ -85,6 +86,10 @@ static void *AI_PCM_task(void *arg) {
             continue;
 
         void *data = RK_MPI_MB_Handle2VirAddr(frame.pMbBlk);
+#ifdef HELMET_RTMP_AVFORMAT
+        if (data && frame.u32Len > 0)
+            rtmp_write_audio_frame(0, (unsigned char *)data, frame.u32Len, frame.u64TimeStamp);
+#endif
 		if( sock > 0)
 			nn_send(sock, data, frame.u32Len, 0);
      
