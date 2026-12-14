@@ -61,20 +61,12 @@ static void *AO_task(void *arg) {
 	return NULL;
 }
 
-RK_S32 ao_set_other(RK_S32 s32SetVolume) {
-	printf("\n=======%s=======\n", __func__);
-	int s32DevId = 0;
-	RK_S32 volume = 0;
-
-	RK_MPI_AO_SetVolume(s32DevId, s32SetVolume);
-	RK_MPI_AO_GetVolume(s32DevId, &volume);
-	RK_LOGI("AO get volume = %d", volume);
-
-	AUDIO_TRACK_MODE_E trackMode;
-	RK_MPI_AO_GetTrackMode(s32DevId, &trackMode);
-	RK_LOGI("AO get track mode = %d", trackMode);
-
-	return 0;
+RK_S32 ao_set_other(RK_S32 volume)
+{
+    RK_S32 result = RK_MPI_AO_SetVolume(0, volume);
+    if (result != RK_SUCCESS)
+        RK_LOGE("set speaker volume failed: %d", result);
+    return result;
 }
 
 RK_S32 init_ao_vqe( void) {

@@ -30,8 +30,103 @@ sos
 设备 /dev/input/event2 发生事件 -> 类型: 1, 代码: 60, 值: 0
 
 **************************************** */
-unsigned int light_brightness_class = 0;
-unsigned int spk_volume_class = 0;
+static pthread_mutex_t device_level_lock = PTHREAD_MUTEX_INITIALIZER;
+static const char light_pwm_path[] = "/sys/devices/platform/pwm-light/hwmon/hwmon2/pwm1";
+
+struct level_setting {
+    const char *name;
+    int value;
+};
+
+static const struct level_setting light_levels[] = {
+    {"off", 0}, {"low", 60}, {"high", 255}
+};
+static const struct level_setting volume_levels[] = {
+    {"low", 20}, {"medium", 50}, {"high", 99}
+};
+static constexpr int level_count = 3;
+
+static const struct level_setting *levels_for(enum device_level_control control)
+{
+    return control == DEVICE_LIGHT ? light_levels : volume_levels;
+}
+
+static int level_index(enum device_level_control control, const char *level)
+{
+    if (!level) return -1;
+    const struct level_setting *levels = levels_for(control);
+    for (int i = 0; i < level_count; ++i)
+        if (strcmp(level, levels[i].name) == 0) return i;
+    return -1;
+}
+
+static int read_level_index(enum device_level_control control)
+{
+    RK_S32 value = 0;
+    if (control == DEVICE_VOLUME) {
+        if (RK_MPI_AO_GetVolume(0, &value) != RK_SUCCESS) return -1;
+    } else {
+        FILE *file = fopen(light_pwm_path, "r");
+        if (!file) return -1;
+        int result = fscanf(file, "%d", &value);
+        fclose(file);
+        if (result != 1) return -1;
+    }
+
+    const struct level_setting *levels = levels_for(control);
+    for (int i = 0; i < level_count; ++i)
+        if (value == levels[i].value) return i;
+    return -1;
+}
+
+static int apply_level(enum device_level_control control, int index)
+{
+    int value = levels_for(control)[index].value;
+    if (control == DEVICE_VOLUME) {
+        if (ao_set_other(value) != RK_SUCCESS) return -1;
+    } else {
+        FILE *file = fopen(light_pwm_path, "w");
+        if (!file) return -1;
+        int written = fprintf(file, "%d\n", value);
+        if (fclose(file) != 0 || written < 0) return -1;
+    }
+    return read_level_index(control) == index ? 0 : -1;
+}
+
+bool device_level_valid(enum device_level_control control, const char *level)
+{
+    return level_index(control, level) >= 0;
+}
+
+int device_level_set(enum device_level_control control, const char *level)
+{
+    int index = level_index(control, level);
+    if (index < 0) return -1;
+    pthread_mutex_lock(&device_level_lock);
+    int result = apply_level(control, index);
+    pthread_mutex_unlock(&device_level_lock);
+    return result;
+}
+
+const char *device_level_get(enum device_level_control control)
+{
+    pthread_mutex_lock(&device_level_lock);
+    int index = read_level_index(control);
+    pthread_mutex_unlock(&device_level_lock);
+    return index < 0 ? NULL : levels_for(control)[index].name;
+}
+
+static void cycle_device_level(enum device_level_control control, enum snd_id prompt)
+{
+    pthread_mutex_lock(&device_level_lock);
+    int index = read_level_index(control);
+    int next = index < 0 ? (control == DEVICE_LIGHT ? 1 : 2) : (index + 1) % level_count;
+    int result = apply_level(control, next);
+    pthread_mutex_unlock(&device_level_lock);
+    if (result == 0) ao_play_snd(prompt);
+    else RK_LOGE("device level change failed: control=%d", control);
+}
+
 bool powerkey_en = false;
 
 #define PHOTO_LONG_PRESS_MS 1000
@@ -157,16 +252,7 @@ void *key_event_task(void *arg)
                             powerkey_en = (bool)ev.value ;
 
                         }else if( ev.code == 115  ){//音量
-                            if( 0 == ev.value ){
-                                spk_volume_class ++;
-                                if( spk_volume_class%3 == 1 )
-                                    ao_set_other( 99 );
-                                else if ( spk_volume_class%3 == 2 )
-                                    ao_set_other( 20 );
-                                else if ( spk_volume_class%3 == 0 )
-                                    ao_set_other( 50 );
-                                ao_play_snd( SND_SPK_V );
-                            }
+                            if (ev.value == 0) cycle_device_level(DEVICE_VOLUME, SND_SPK_V);
                         }else if( ev.code == 62  ){//录音
                             if( 1 == ev.value ){
                                 if (lwsc_platform_recording()) lwsc_interrupt_platform_recording();
@@ -202,16 +288,7 @@ void *key_event_task(void *arg)
                             }
 
                         }else if( ev.code == 60  ){//灯
-                            if( 0 == ev.value ){
-                                light_brightness_class ++;
-                                if( light_brightness_class%3 == 1 )
-                                    system("echo 60 > /sys/devices/platform/pwm-light/hwmon/hwmon2/pwm1");
-                                else if ( light_brightness_class%3 == 2 )
-                                    system("echo 255 > /sys/devices/platform/pwm-light/hwmon/hwmon2/pwm1");
-                                else if ( light_brightness_class%3 == 0 )
-                                    system("echo 0 > /sys/devices/platform/pwm-light/hwmon/hwmon2/pwm1");
-                                ao_play_snd( SND_LED );
-                            }
+                            if (ev.value == 0) cycle_device_level(DEVICE_LIGHT, SND_LED);
                         }else if( ev.code == 59  ){//长按 SOS，只上报告警
                             if (ev.value == 1 && !sos_pressed) {
                                 sos_pressed = true;

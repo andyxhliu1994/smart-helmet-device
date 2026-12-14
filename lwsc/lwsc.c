@@ -1,4 +1,5 @@
 #include "lwsc.h"
+#include "key.h"
 #include "rtmp.h"
 #include "telemetry.h"
 
@@ -69,7 +70,7 @@ static long long hello_accepted_at_ms = 0;
 #define UPLOAD_ACK_TIMEOUT_SECONDS 5
 #define VOICE_END_TIMEOUT_SECONDS 5
 #define DEVICE_PROTOCOL_VERSION "1.0"
-#define DEVICE_APP_VERSION "1.3.0"
+#define DEVICE_APP_VERSION "1.3.1"
 
 #define LWSC_RECONNECT_SECONDS 10
 #define DEVICE_STATUS_INTERVAL_MS 60000
@@ -254,6 +255,25 @@ static void handle_platform_command(const char *cmd, cJSON *root)
         queue_command_ack(id, "rejected", "INVALID_COMMAND");
         return;
     }
+    if (strcmp(cmd, "set_light") == 0 || strcmp(cmd, "set_volume") == 0) {
+        enum device_level_control control = strcmp(cmd, "set_light") == 0
+            ? DEVICE_LIGHT : DEVICE_VOLUME;
+        cJSON *level = cJSON_GetObjectItem(root, "level");
+        if (!cJSON_IsString(level) || !device_level_valid(control, level->valuestring)) {
+            queue_command_ack(id, "rejected", "INVALID_LEVEL");
+            return;
+        }
+        queue_command_ack(id, "accepted", NULL);
+        cJSON *data = cJSON_CreateObject();
+        if (!data || !cJSON_AddStringToObject(data, "level", level->valuestring) ||
+            device_level_set(control, level->valuestring) != 0) {
+            cJSON_Delete(data);
+            queue_command_result(id, cmd, "failed", "EXECUTION_FAILED", NULL);
+            return;
+        }
+        queue_command_result(id, cmd, "success", NULL, data);
+        return;
+    }
     if (strcmp(cmd, "get_status") == 0) {
         queue_command_ack(id, "accepted", NULL);
         cJSON *data = cJSON_CreateObject();
@@ -270,6 +290,10 @@ static void handle_platform_command(const char *cmd, cJSON *root)
         pthread_mutex_unlock(&voice_lock);
         cJSON_AddBoolToObject(data, "playing", playing);
         cJSON_AddBoolToObject(data, "streaming", rtmp_is_streaming());
+        const char *light = device_level_get(DEVICE_LIGHT);
+        const char *volume = device_level_get(DEVICE_VOLUME);
+        if (light) cJSON_AddStringToObject(data, "light_level", light);
+        if (volume) cJSON_AddStringToObject(data, "volume_level", volume);
         struct timespec uptime = {0};
         clock_gettime(CLOCK_MONOTONIC, &uptime);
         cJSON_AddNumberToObject(data, "uptime_seconds", (double)uptime.tv_sec);
